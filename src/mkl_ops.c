@@ -36,7 +36,7 @@ void mkl_print_info(void) {
  */
 float* create_gaussian_kernel_1d(int size, float sigma) {
     if (size <= 0 || size % 2 == 0) {
-        fprintf(stderr, "Erreur: Taille de noyau invalide (doit être impair)\n");
+        fprintf(stderr, "Erreur: Taille de noyau invalide\n");
         return NULL;
     }
 
@@ -139,7 +139,7 @@ ImageFloat* convolve_separable_1d(const ImageFloat *img,
 ImageFloat* convolve_separable(const ImageFloat *img,
                                const float *kernel_1d,
                                int kernel_size) {
-    if (!img || !kernel_1d) {
+    if (!img || !kernel_1d || img->data == NULL || kernel_size <= 0) {
         fprintf(stderr, "Erreur: Paramètres invalides\n");
         return NULL;
     }
@@ -160,35 +160,9 @@ ImageFloat* convolve_separable(const ImageFloat *img,
 }
 
 /**
- * Fonction de debug pour vérifier les paramètres FFT
- */
-static void print_fft_error(MKL_LONG status, const char* function_name) {
-    switch(status) {
-        case DFTI_UNIMPLEMENTED:
-            fprintf(stderr, "%s: DFTI_UNIMPLEMENTED\n", function_name);
-            break;
-        case DFTI_MEMORY_ERROR:
-            fprintf(stderr, "%s: DFTI_MEMORY_ERROR\n", function_name);
-            break;
-        case DFTI_INVALID_CONFIGURATION:
-            fprintf(stderr, "%s: DFTI_INVALID_CONFIGURATION\n", function_name);
-            break;
-        case DFTI_INCONSISTENT_CONFIGURATION:
-            fprintf(stderr, "%s: DFTI_INCONSISTENT_CONFIGURATION\n", function_name);
-            break;
-        case DFTI_MULTITHREADED_ERROR:
-            fprintf(stderr, "%s: DFTI_MULTITHREADED_ERROR\n", function_name);
-            break;
-        case DFTI_BAD_DESCRIPTOR:
-            fprintf(stderr, "%s: DFTI_BAD_DESCRIPTOR\n", function_name);
-            break;
-        default:
-            fprintf(stderr, "%s: Erreur inconnue (status=%ld)\n", function_name, status);
-    }
-}
-
+ * Transformée de Fourier 2D directe (Real to Complex)
 /**
- * Transformée de Fourier 2D directe - Version simplifiée et robuste
+ * Transformée de Fourier 2D directe (Real to Complex)
  */
 void* fft_2d_forward(const float *img, int width, int height) {
     if (!img || width <= 0 || height <= 0) {
@@ -197,85 +171,65 @@ void* fft_2d_forward(const float *img, int width, int height) {
     }
 
     DFTI_DESCRIPTOR_HANDLE handle = NULL;
-    MKL_LONG dims[2] = {height, width};
+    MKL_LONG dims[2] = {(MKL_LONG)height, (MKL_LONG)width};
     MKL_LONG status;
-    
-    printf("FFT 2D: %dx%d\n", width, height);
-    
-    // 1. Créer le descripteur pour DFTI_REAL
+
+    // 1. Créer le descripteur pour une FFT Réelle vers Complexe
     status = DftiCreateDescriptor(&handle, DFTI_SINGLE, DFTI_REAL, 2, dims);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiCreateDescriptor");
-        return NULL;
-    }
-    
-    // 2. Définir le format de stockage conjugué-pair (obligatoire pour DFTI_REAL)
-    status = DftiSetValue(handle, DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_CONJUGATE_EVEN_STORAGE");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 3. Pas de scaling lors de la transformée directe
-    status = DftiSetValue(handle, DFTI_FORWARD_SCALE, 1.0f);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_FORWARD_SCALE");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 4. Scaling pour l'inverse (sera appliqué plus tard)
-    status = DftiSetValue(handle, DFTI_BACKWARD_SCALE, 1.0f / (width * height));
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_BACKWARD_SCALE");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 5. Placement: NOT_INPLACE (plus stable)
-    status = DftiSetValue(handle, DFTI_PLACEMENT, DFTI_NOT_INPLACE);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_PLACEMENT");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 6. Finaliser la configuration
+    if (status != DFTI_NO_ERROR) return NULL;
+
+    // 2. Configuration du placement (Out-of-place)
+    DftiSetValue(handle, DFTI_PLACEMENT, DFTI_NOT_INPLACE);
+
+    // 3. Demander le format complexe complet (Real+Imag) pour le buffer de sortie
+    DftiSetValue(handle, DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX);
+
+    // 4. Configuration des Strides d'ENTRÉE (Image réelle)
+    // Format standard : ligne par ligne sans padding
+    MKL_LONG i_strides[3] = {0, (MKL_LONG)width, 1};
+    DftiSetValue(handle, DFTI_INPUT_STRIDES, i_strides);
+
+    // 5. Configuration des Strides de SORTIE (Spectre complexe)
+    // Le spectre d'une FFT réelle a une largeur de (width/2 + 1)
+    MKL_LONG o_strides[3] = {0, (MKL_LONG)(width / 2 + 1), 1};
+    DftiSetValue(handle, DFTI_OUTPUT_STRIDES, o_strides);
+
+    // 6. Commit de la configuration (Essentiel avant calcul)
     status = DftiCommitDescriptor(handle);
     if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiCommitDescriptor");
+        char* msg = DftiErrorMessage(status);
+        fprintf(stderr, "Erreur MKL Commit: %s\n", msg);
         DftiFreeDescriptor(&handle);
         return NULL;
     }
-    
-    // 7. Calculer la taille du buffer de sortie
-    // Pour DFTI_REAL avec DFTI_NOT_INPLACE, la taille est: height * (width/2 + 1) * 2
-    size_t out_size = (size_t)height * (width/2 + 1) * 2;
-    float* fft_result = (float*)mkl_malloc(out_size * sizeof(float), 64);
+
+    // 7. Allocation du résultat (Taille : H * (W/2 + 1) * 2 floats)
+    size_t complex_count = (size_t)height * (width / 2 + 1);
+    float *fft_result = (float*)mkl_malloc(complex_count * 2 * sizeof(float), 64);
+
     if (!fft_result) {
-        fprintf(stderr, "Erreur: Allocation mémoire pour FFT échouée\n");
+        fprintf(stderr, "Erreur: Allocation mémoire FFT échouée\n");
         DftiFreeDescriptor(&handle);
         return NULL;
     }
+
+    // 8. Calcul de la FFT
+    status = DftiComputeForward(handle, (void*)img, fft_result);
     
-    // 8. Exécuter la FFT
-    status = DftiComputeForward(handle, (float*)img, fft_result);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiComputeForward");
-        mkl_free(fft_result);
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 9. Libérer le descripteur
+    // Nettoyage du descripteur
     DftiFreeDescriptor(&handle);
-    
+
+    if (status != DFTI_NO_ERROR) {
+        mkl_free(fft_result);
+        return NULL;
+    }
+
     return fft_result;
 }
 
+
 /**
- * Transformée de Fourier 2D inverse - Version simplifiée et robuste
+ * Transformée de Fourier 2D inverse (Complex to Real)
  */
 float* fft_2d_backward(void *fft_data, int width, int height) {
     if (!fft_data || width <= 0 || height <= 0) {
@@ -285,115 +239,67 @@ float* fft_2d_backward(void *fft_data, int width, int height) {
 
     DFTI_DESCRIPTOR_HANDLE handle = NULL;
     MKL_LONG dims[2] = {height, width};
-    MKL_LONG status;
     
-    printf("IFFT 2D: %dx%d\n", width, height);
+    // Créer le descripteur FFT 2D
+    DftiCreateDescriptor(&handle, DFTI_SINGLE, DFTI_REAL, 2, dims);
     
-    // 1. Créer le descripteur pour DFTI_REAL
-    status = DftiCreateDescriptor(&handle, DFTI_SINGLE, DFTI_REAL, 2, dims);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiCreateDescriptor (IFFT)");
-        return NULL;
-    }
+    // Configuration
+    DftiSetValue(handle, DFTI_PLACEMENT, DFTI_NOT_INPLACE);
+    DftiSetValue(handle, DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX);
     
-    // 2. Définir le format de stockage conjugué-pair
-    status = DftiSetValue(handle, DFTI_CONJUGATE_EVEN_STORAGE, DFTI_COMPLEX_COMPLEX);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_CONJUGATE_EVEN_STORAGE (IFFT)");
+    // Commit
+    DftiCommitDescriptor(handle);
+    
+    // Allocation pour le résultat réel
+    size_t real_size = height * width;
+    float *result = (float*)mkl_malloc(real_size * sizeof(float), 64);
+    
+    if (!result) {
+        fprintf(stderr, "Erreur: Allocation IFFT résultat échouée\n");
         DftiFreeDescriptor(&handle);
         return NULL;
     }
     
-    // 3. Scaling inverse (doit correspondre à la FFT)
-    status = DftiSetValue(handle, DFTI_BACKWARD_SCALE, 1.0f / (width * height));
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_BACKWARD_SCALE (IFFT)");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
+    // Calculer l'IFFT
+    DftiComputeBackward(handle, fft_data, result);
     
-    // 4. Placement: NOT_INPLACE
-    status = DftiSetValue(handle, DFTI_PLACEMENT, DFTI_NOT_INPLACE);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiSetValue DFTI_PLACEMENT (IFFT)");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 5. Finaliser la configuration
-    status = DftiCommitDescriptor(handle);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiCommitDescriptor (IFFT)");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 6. Allouer le buffer de sortie (domaine spatial réel)
-    size_t real_size = (size_t)height * width;
-    float* spatial_result = (float*)mkl_malloc(real_size * sizeof(float), 64);
-    if (!spatial_result) {
-        fprintf(stderr, "Erreur: Allocation mémoire pour IFFT échouée\n");
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 7. Exécuter l'IFFT
-    status = DftiComputeBackward(handle, fft_data, spatial_result);
-    if (status != DFTI_NO_ERROR) {
-        print_fft_error(status, "DftiComputeBackward");
-        mkl_free(spatial_result);
-        DftiFreeDescriptor(&handle);
-        return NULL;
-    }
-    
-    // 8. Libérer le descripteur
     DftiFreeDescriptor(&handle);
     
-    return spatial_result;
+    // Normalisation (MKL ne normalise pas automatiquement)
+    float scale = 1.0f / (float)(width * height);
+    for (size_t i = 0; i < real_size; i++) {
+        result[i] *= scale;
+    }
+    
+    return result;
 }
 
 /**
- * Multiplication de deux spectres FFT
+ * Multiplication point à point de deux spectres FFT (complexes)
  */
 void fft_multiply(void *fft1, const void *fft2, int width, int height) {
     if (!fft1 || !fft2) return;
     
-    float* f1 = (float*)fft1;
-    const float* f2 = (const float*)fft2;
+    float *f1 = (float*)fft1;
+    const float *f2 = (const float*)fft2;
     
-    // La représentation est: chaque ligne a (width/2 + 1) nombres complexes
-    // Donc 2*(width/2 + 1) floats par ligne
-    int row_stride = 2 * (width/2 + 1);
+    // Taille du spectre complexe
+    size_t complex_count = height * (width / 2 + 1);
     
-    for (int y = 0; y < height; y++) {
-        int row_start = y * row_stride;
+    // Multiplication complexe: (a + bi)(c + di) = (ac - bd) + (ad + bc)i
+    for (size_t i = 0; i < complex_count; i++) {
+        float a = f1[2*i];     // Partie réelle de fft1
+        float b = f1[2*i + 1]; // Partie imaginaire de fft1
+        float c = f2[2*i];     // Partie réelle de fft2
+        float d = f2[2*i + 1]; // Partie imaginaire de fft2
         
-        // Traitement spécial pour le premier et dernier élément (si width pair)
-        for (int x = 0; x <= width/2; x++) {
-            if (x == 0 || (width % 2 == 0 && x == width/2)) {
-                // Éléments purement réels (DC et Nyquist si width pair)
-                int idx = row_start + x;
-                f1[idx] *= f2[idx];
-            } else {
-                // Nombres complexes
-                int re_idx = row_start + 2*x - 1;
-                int im_idx = row_start + 2*x;
-                
-                float a_re = f1[re_idx];
-                float a_im = f1[im_idx];
-                float b_re = f2[re_idx];
-                float b_im = f2[im_idx];
-                
-                // Multiplication complexe: (a_re + i*a_im) * (b_re + i*b_im)
-                f1[re_idx] = a_re * b_re - a_im * b_im;
-                f1[im_idx] = a_re * b_im + a_im * b_re;
-            }
-        }
+        f1[2*i]     = a*c - b*d;  // Nouvelle partie réelle
+        f1[2*i + 1] = a*d + b*c;  // Nouvelle partie imaginaire
     }
 }
 
 /**
- * Convolution via FFT
+ * Convolution via FFT (méthode rapide)
  */
 ImageFloat* convolve_fft(const ImageFloat *img, const Kernel *kernel) {
     if (!img || !img->data || !kernel || !kernel->weights) {
@@ -401,80 +307,71 @@ ImageFloat* convolve_fft(const ImageFloat *img, const Kernel *kernel) {
         return NULL;
     }
 
-    printf("Convolution FFT: image %dx%d, noyau %dx%d\n",
+    printf("Convolution FFT: %dx%d avec noyau %dx%d\n",
            img->width, img->height, kernel->size, kernel->size);
 
     // Créer l'image de sortie
     ImageFloat *output = create_image_float(img->width, img->height, img->channels);
     if (!output) return NULL;
 
-    // 1. Préparer le noyau paddé
-    size_t img_pixels = (size_t)img->width * img->height;
-    float *kernel_padded = (float*)mkl_calloc(img_pixels, sizeof(float), 64);
+    // Préparer le noyau zéro-paddé à la taille de l'image
+    float *kernel_padded = (float*)mkl_calloc(img->width * img->height, sizeof(float), 64);
     if (!kernel_padded) {
         fprintf(stderr, "Erreur: Allocation kernel paddé échouée\n");
         free_image_float(output);
         return NULL;
     }
-    
-    // Placer le noyau en haut à gauche (convolution circulaire)
-    for (int ky = 0; ky < kernel->size; ky++) {
-        for (int kx = 0; kx < kernel->size; kx++) {
-            int y = ky;
-            int x = kx;
-            if (y < img->height && x < img->width) {
-                kernel_padded[y * img->width + x] = kernel->weights[ky * kernel->size + kx];
-            }
+
+    // Copier le noyau au centre (décalé pour éviter les artefacts)
+    int k_half = kernel->size / 2;
+    for (int y = 0; y < kernel->size; y++) {
+        for (int x = 0; x < kernel->size; x++) {
+            int dst_y = (y - k_half + img->height) % img->height;
+            int dst_x = (x - k_half + img->width) % img->width;
+            kernel_padded[dst_y * img->width + dst_x] = kernel->weights[y * kernel->size + x];
         }
     }
-    
-    // 2. FFT du noyau
+
+    // FFT du noyau
     void *kernel_fft = fft_2d_forward(kernel_padded, img->width, img->height);
     mkl_free(kernel_padded);
-    
+
     if (!kernel_fft) {
-        fprintf(stderr, "Erreur: FFT du noyau échouée\n");
+        fprintf(stderr, "Erreur: FFT kernel échouée\n");
         free_image_float(output);
         return NULL;
     }
-    
-    // 3. Traiter chaque canal
+
+    // Pour chaque canal
     size_t pixels_per_channel = (size_t)img->width * img->height;
     for (int c = 0; c < img->channels; c++) {
-        printf("  Traitement du canal %d/%d\n", c+1, img->channels);
-        
         const float *src = img->data + c * pixels_per_channel;
         float *dst = output->data + c * pixels_per_channel;
-        
-        // 4. FFT de l'image (canal courant)
+
+        // FFT de l'image
         void *img_fft = fft_2d_forward(src, img->width, img->height);
         if (!img_fft) {
-            fprintf(stderr, "Erreur: FFT du canal %d échouée\n", c);
+            fprintf(stderr, "Erreur: FFT image échouée (canal %d)\n", c);
             continue;
         }
-        
-        // 5. Multiplication dans le domaine fréquentiel
+
+        // Multiplication dans le domaine fréquentiel
         fft_multiply(img_fft, kernel_fft, img->width, img->height);
-        
-        // 6. IFFT pour revenir au domaine spatial
+
+        // IFFT pour revenir au domaine spatial
         float *result = fft_2d_backward(img_fft, img->width, img->height);
         mkl_free(img_fft);
-        
+
         if (result) {
-            // Copier le résultat
             memcpy(dst, result, pixels_per_channel * sizeof(float));
             mkl_free(result);
-        } else {
-            fprintf(stderr, "Erreur: IFFT du canal %d échouée\n", c);
-            // Remplir par des zéros en cas d'erreur
-            memset(dst, 0, pixels_per_channel * sizeof(float));
         }
     }
-    
-    // 7. Nettoyer
+
     mkl_free(kernel_fft);
-    
-    printf("Convolution FFT terminée avec succès\n");
+
+    printf("Convolution FFT terminée\n");
+
     return output;
 }
 
@@ -497,6 +394,7 @@ void blas_vector_op(const float *a, const float *b, float *result,
             break;
             
         case 'm': // Multiplication element-wise
+            #pragma omp parallel for
             for (size_t i = 0; i < size; i++) {
                 result[i] = a[i] * b[i];
             }
